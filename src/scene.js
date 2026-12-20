@@ -1,0 +1,514 @@
+import * as THREE from 'three'
+import { panelPose, seatedAt, startAt, roadMix } from './drive/entrance.js'
+import { engineMix } from './drive/trip.js'
+import { isHeadlamp } from './inspection'
+import { frameCamera, rig } from './model/articulation'
+import { addDriver } from './model/driver'
+import { makeBikeRack } from './model/bikeRack'
+import { rackDuration, ease } from './rack'
+import { makePearl } from './model/body'
+import { switches } from './model/dashboard'
+import { createVapor } from './model/vapor'
+import { runningLights } from './model/runningLights'
+import { createMirrors } from './model/reflections'
+import { mirrorFocus, tabletFocus } from './model/sightlines'
+import { makeWheels } from './pearlWheels'
+
+// A neutral cyclorama with broad strip lights. Reflections travel across the
+// paint and glazing as the camera moves. The small HDR map is generated once.
+function studioMap() {
+  const w = 512,
+    h = w / 2
+  const data = new Float32Array(w * h * 4)
+  const soft = (x, a, b) => {
+    const t = Math.max(0, Math.min(1, (x - a) / (b - a)))
+    return t * t * (3 - 2 * t)
+  }
+  for (let j = 0; j < h; j++) {
+    const y = Math.sin(Math.PI * ((j + 0.5) / h - 0.5))
+    const sky = soft(y, -0.04, 0.66)
+    const wall = 0.16 + 0.18 * sky + 0.42 * soft(-y, 0.18, 0.98)
+    for (let i = 0; i < w; i++) {
+      const theta = 2 * Math.PI * ((i + 0.5) / w - 0.5)
+      const x = Math.cos(theta),
+        z = Math.sin(theta)
+      const panel = (distance, start, end) => 1 - soft(Math.abs(distance), start, end)
+      const side =
+        panel(y - 0.36 + 0.12 * x, 0.06, 0.235) * (0.2 + 2.95 * panel(x + 0.12, 0.42, 0.81))
+      const back = panel(y - 0.64 + 0.15 * z, 0.12, 0.29) * panel(z - 0.12, 0.32, 0.82) * 2.4
+      const top = soft(y, 0.73, 0.97) * 1.45
+      const rim = panel(y - 0.047, 0.021, 0.062) * (0.2 + 0.5 * panel(z, 0.4, 0.95))
+      const floor = panel(y + 0.29, 0.09, 0.24) * panel(x, 0.36, 0.76) * 0.52
+      const n = (j * w + i) * 4
+      const strip = panel(y - 0.19 - 0.09 * z, 0.009, 0.066) * (1.75 + 1.6 * panel(x, 0.56, 0.91))
+      const long = panel(y - 0.58 + 0.15 * x, 0.04, 0.21) * panel(x - 0.38, 0.39, 0.78) * 1.44
+      const screen = panel(y - 0.875 + 0.055 * z, 0.031, 0.08) * panel(x - 0.19, 0.2, 0.77) * 1.63
+      const power =
+        wall + side * 0.61 + back * 0.87 + top * 0.55 + rim + floor + strip + long + screen
+      data[n] = power * (1.01 - 0.045 * sky)
+      data[n + 1] = power
+      data[n + 2] = power * (0.995 + 0.04 * sky)
+      data[n + 3] = 1
+    }
+  }
+  const map = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.FloatType)
+  map.mapping = THREE.EquirectangularReflectionMapping
+  map.needsUpdate = true
+  return map
+}
+
+// Half-meter floor grid in world space. Filter the lines in screen pixels
+// and let them disappear near the horizon before they become subpixel noise.
+function studioGrid(pixelRatio) {
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
+    uniforms: { pixelRatio: { value: pixelRatio }, strength: { value: 1 } },
+    vertexShader: `
+      varying vec2 tile;
+      void main() {
+        tile = position.xy * 2.;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
+      }`,
+    fragmentShader: `
+      uniform float pixelRatio, strength;
+      varying vec2 tile;
+      void main() {
+        vec2 pixel = max(fwidth(tile), vec2(.00001)) * pixelRatio;
+        vec2 dist = abs(fract(tile + .5) - .5) / pixel;
+        vec2 line = (1. - smoothstep(vec2(.04), vec2(.91), dist))
+                  * (1. - smoothstep(vec2(.065), vec2(.2), pixel));
+        float fade = 1. - smoothstep(6., 21., length(tile));
+        // Fade only the grid at the controls, never the tires or paint.
+        fade *= smoothstep(0., 42. * pixelRatio, gl_FragCoord.y);
+        gl_FragColor = vec4(.21, .25, .29, .128 * strength * fade * max(line.x, line.y));
+      }`,
+  })
+  const grid = new THREE.Mesh(new THREE.PlaneGeometry(22, 22), material)
+  grid.rotation.x = -Math.PI / 2
+  grid.renderOrder = -1
+  grid.layers.set(1) // Exclude from mirror captures and panel picking.
+  return grid
+}
+
+// A few soft contact shadows keep the wheels planted without a shadow pass.
+function groundShadow(carrier = false, foot = false) {
+  const surface = document.createElement('canvas')
+  surface.width = 512
+  surface.height = 256
+  const ctx = surface.getContext('2d')
+  ctx.scale(512 / 7, 256 / 3.5)
+  ctx.translate(3.5, 1.75)
+  function spot(x, z, w, h, alpha) {
+    ctx.save()
+    ctx.translate(x, z)
+    ctx.scale(w, h)
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, 1)
+    g.addColorStop(0, 'rgba(10,11,13,' + alpha + ')')
+    g.addColorStop(0.57, 'rgba(15,15,17,' + alpha * 0.72 + ')')
+    g.addColorStop(1, 'rgba(21,21,23,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(-1, -1, 2, 2)
+    ctx.restore()
+  }
+  if (foot) {
+    spot(0, 0, 2.85, 1.42, 0.39)
+    spot(0, 0, 1.85, 0.78, 0.63)
+  } else if (carrier) {
+    spot(-0.21, 0, 0.54, 0.31, 0.47)
+    spot(0.04, 0, 0.57, 1.14, 0.31)
+    for (const z of [-0.5, 0.5]) spot(0.065, z, 0.45, 0.44, 0.27)
+  } else {
+    spot(0, 0, 2.78, 1.33, 0.66)
+    for (const s of [-1, 1]) {
+      spot(s * 0.95, 0, 1.69, 1.13, 0.85)
+      for (const z of [-0.805, 0.805]) {
+        spot(1.345 * s, z, 0.56, 0.369, 0.87)
+        spot(1.345 * s, z, 0.31, 0.214, 0.99)
+      }
+    }
+  }
+  const plane = new THREE.Mesh(
+    new THREE.PlaneGeometry(7, 3.5),
+    new THREE.MeshBasicMaterial({
+      map: new THREE.CanvasTexture(surface),
+      transparent: true,
+      depthWrite: false,
+    }),
+  )
+  // Soften the cut at the very bottom of a wide, shallow viewport.
+  plane.material.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <opaque_fragment>',
+      'diffuseColor.a *= smoothstep(0., 29., gl_FragCoord.y);\n#include <opaque_fragment>',
+    )
+  }
+  plane.rotation.x = -Math.PI / 2
+  return plane
+}
+
+export function createScene(canvas) {
+  const gl = canvas.getContext('webgl2', {
+    alpha: true,
+    antialias: true,
+    powerPreference: 'high-performance',
+  })
+  if (!gl) throw new Error('WebGL 2 unavailable')
+  const renderer = new THREE.WebGLRenderer({ canvas, context: gl, alpha: true, antialias: true })
+  renderer.toneMapping = THREE.NeutralToneMapping
+  renderer.toneMappingExposure = 0.93
+  const scene = new THREE.Scene()
+  const vehicle = new THREE.Group()
+  const camera = new THREE.PerspectiveCamera(17.7, 1, 0.024, 60)
+  let updateDriver,
+    rack,
+    rackShadow,
+    lighting,
+    body,
+    lights,
+    vapor,
+    pose,
+    updateDashboard,
+    mirrors,
+    wheels,
+    grid,
+    highway,
+    walker,
+    shadow
+  const studioRatio = Math.min(2, Math.max(1.35, window.devicePixelRatio || 1))
+  // Cap fill rate on high-density phones, then adapt only after sustained slow frames.
+  let driveRatio = Math.min(1.5, window.devicePixelRatio || 1),
+    slow = 0
+  const fill = new THREE.DirectionalLight(0xfffcf8, 0)
+  const key = new THREE.DirectionalLight(0xfffcf8, 0.89)
+  const rim = new THREE.DirectionalLight(0xf7f9ff, 0.82)
+  const ambient = new THREE.HemisphereLight(0xf4f6ff, 0xd5d1cb, 0.51)
+  const pick = new THREE.Raycaster()
+  const hitSurfaces = []
+  const glazing = new Set()
+  const point = new THREE.Vector3()
+  const targets = Object.entries(switches).map(([name, position]) => ({ name, position }))
+  function locateControls(driving = false) {
+    for (const target of targets) {
+      target.visible = false
+      if (driving !== (target.name === 'navigation')) continue
+      point
+        .set(...target.position)
+        .applyMatrix4(body.matrixWorld)
+        .project(camera)
+      target.visible = Math.abs(point.x) < 1 && Math.abs(point.y) < 1 && Math.abs(point.z) < 1
+      target.x = (1 + point.x) * width * 0.5
+      target.y = (1 - point.y) * height * 0.5
+    }
+    return targets
+  }
+  // Hit-test only the switch deck and the shifter, below the climate panel.
+  const consoleDeck = new THREE.Box3(
+    new THREE.Vector3(-0.43, 0.665, -0.12),
+    new THREE.Vector3(-0.174, 0.761, 0.12),
+  )
+  const gearLever = new THREE.Box3(
+    new THREE.Vector3(-0.37, 0.741, -0.084),
+    new THREE.Vector3(-0.268, 0.89, -0.01),
+  )
+  function consoleAt(x, y) {
+    pick.setFromCamera({ x, y }, camera)
+    return pick.ray.intersectsBox(consoleDeck) || pick.ray.intersectsBox(gearLever)
+  }
+  let tablet
+  function tabletAt(x, y) {
+    pick.setFromCamera({ x, y }, camera)
+    return pick.intersectObject(tablet, false).length > 0
+  }
+  function mirrorAt(x, y) {
+    pick.setFromCamera({ x, y }, camera)
+    return mirrors.sideAt(pick)
+  }
+  function panelAt(x, y, touch = false) {
+    pick.setFromCamera({ x, y }, camera)
+    hitSurfaces.length = 0
+    let cover
+    scene.traverseVisible((object) => {
+      if (object.isMesh && !object.material.map?.isCanvasTexture) hitSurfaces.push(object)
+      if (object.material?.name === 'pearl-lens-cover') cover = object
+    })
+    const [hit] = pick.intersectObjects(hitSurfaces, false)
+    if (hit && hit.object === cover) return hit.point.z > 0 ? 'lampLeft' : 'lampRight'
+    for (let current = hit?.object; current; current = current.parent) {
+      if (current.userData.panel) return current.userData.panel
+    }
+    // Phone-size lamps can be just 10px tall. Give misses a little vertical
+    // tolerance, while respecting panel hits and occlusion by the car.
+    if (touch && cover) {
+      for (const dy of [-8, 8]) {
+        pick.setFromCamera({ x, y: y + (2 * dy) / height }, camera)
+        if (!pick.intersectObject(cover, false).length) continue
+        const [nearby] = pick.intersectObjects(hitSurfaces, false)
+        if (nearby?.object === cover) return nearby.point.z > 0 ? 'lampLeft' : 'lampRight'
+      }
+    }
+    return null
+  }
+  const dispose = () => {
+    highway?.dispose()
+    mirrors?.dispose()
+    vapor?.dispose()
+    const geometries = new Set(),
+      materials = new Set()
+    scene.traverse((obj) => {
+      if (obj.isMesh || obj.isPoints) {
+        geometries.add(obj.geometry)
+        materials.add(obj.material)
+      }
+    })
+    geometries.forEach((g) => g.dispose())
+    materials.forEach((mat) => {
+      mat.map?.dispose()
+      mat.dispose()
+    })
+    lighting?.dispose()
+    renderer.dispose()
+    renderer.forceContextLoss()
+  }
+  try {
+    const environment = studioMap()
+    const pmrem = new THREE.PMREMGenerator(renderer)
+    lighting = pmrem.fromEquirectangular(environment)
+    scene.environment = lighting.texture
+    scene.environmentIntensity = 0.81
+    environment.dispose()
+    pmrem.dispose()
+    ;({ body, updateDashboard } = makePearl())
+    tablet = body.getObjectByName('Infotainment')
+    pose = rig(body)
+    updateDriver = addDriver(body)
+    mirrors = createMirrors(body, scene, renderer)
+    body.traverse(({ material }) => {
+      if (material?.userData.exteriorTint) glazing.add(material)
+    })
+    lights = runningLights(body)
+    scene.add(fill)
+    wheels = makeWheels()
+    shadow = groundShadow()
+    vehicle.add(body, wheels, shadow)
+    scene.add(vehicle)
+    vapor = createVapor(scene)
+    key.position.set(-4, 4.2, 9)
+    rim.position.set(4, 4.55, -9)
+    scene.add(key, rim, ambient)
+    renderer.setPixelRatio(studioRatio)
+    camera.layers.enable(1)
+    grid = studioGrid(studioRatio)
+    scene.add(grid)
+  } catch (error) {
+    dispose()
+    throw error
+  }
+  function showWalker(intro, open) {
+    if (!walker) {
+      walker = highway.makeBoarding()
+      walker.root.traverse((part) => part.layers.set(1))
+      scene.add(walker.root)
+      for (const leg of [walker.left, walker.right]) {
+        leg.shadow = groundShadow(false, true)
+        leg.shadow.layers.set(1)
+        scene.add(leg.shadow)
+      }
+    }
+    walker.root.visible = true
+    walker.pose(intro.time, open || 0, intro.speech, !!intro.parking)
+    for (const { ankle, shadow: spot } of [walker.left, walker.right]) {
+      ankle.localToWorld(point.set(-0.065, -0.083, 0))
+      spot.visible = point.y < 0.24
+      if (!spot.visible) continue
+      const lift = ease(point.y, 0, 0.24)
+      spot.material.opacity = 0.78 * (1 - lift)
+      spot.scale.setScalar(0.099 + 0.038 * lift)
+      spot.position.set(point.x, 0.003, point.z)
+      spot.rotation.z = Math.atan2(-ankle.matrixWorld.elements[2], ankle.matrixWorld.elements[0])
+    }
+  }
+  let width, height
+  function draw(
+    a,
+    e,
+    zoom,
+    {
+      drive = null,
+      rackTime = 0,
+      rackCloseUp = 0,
+      consoleView = false,
+      welcome = null,
+      highBeams = false,
+      dt = 0,
+      mode = 'off',
+      poweredSeconds = 1,
+      engine = 0,
+      shake = 0,
+      phase = 0,
+      view = 'exterior',
+      opened = {},
+    } = {},
+  ) {
+    if (drive && drive.preset !== 'hero' && !drive.paused && dt > 0) {
+      slow = dt > 0.041 ? slow + 1 : Math.max(0, slow - 1)
+      if (slow >= 24 && driveRatio > 0.8) {
+        driveRatio = Math.max(0.8, driveRatio - 0.25)
+        slow = 0
+      }
+    }
+    const cover = drive?.preset === 'hero'
+    const pixelBudget = cover ? 2500000 : drive?.game ? 1470000 : 1900000
+    const ratio = drive
+      ? Math.min(
+          cover ? studioRatio : driveRatio,
+          Math.sqrt(pixelBudget / Math.max(1, canvas.clientWidth * canvas.clientHeight)),
+        )
+      : studioRatio
+    if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio)
+    if (width !== canvas.clientWidth || height !== canvas.clientHeight) {
+      width = canvas.clientWidth
+      height = canvas.clientHeight
+      renderer.setSize(width, height, false)
+      camera.aspect = width / height
+      camera.userData.viewportHeight = height
+      camera.updateProjectionMatrix()
+    }
+    const intro = drive?.intro
+    const walking = intro && intro.time < seatedAt
+    const road = intro ? roadMix(intro.time, intro.parking) : Number(!!drive)
+    if (intro) opened = panelPose(intro)
+    pose(opened)
+    if (walking && intro.time >= 0) showWalker(intro, opened.frontLeft)
+    else if (walker)
+      walker.root.visible = walker.left.shadow.visible = walker.right.shadow.visible = false
+    if (rackTime && !rack) {
+      rack = makeBikeRack(body)
+      rackShadow = groundShadow(true)
+      rackShadow.layers.set(1)
+      shadow.add(rackShadow)
+      // The parent shadow already lies flat on the road.
+      rackShadow.rotation.x = 0
+      rackShadow.position.set(2.75, 0, 0.002)
+    }
+    if (rackShadow) {
+      rackShadow.visible = rackTime > 0
+      rackShadow.material.opacity =
+        ease(rackTime, 0, 0.7) * (0.42 + 0.58 * ease(rackTime, 1.42, rackDuration))
+    }
+    rack?.(rackTime)
+    updateDriver(
+      walking ? null : drive,
+      view === 'cabin' && drive?.preset !== 'driver',
+      consoleView,
+    )
+    for (const glass of glazing) {
+      const cabin = view === 'cabin'
+      glass.userData.studio.value = cabin ? 0 : 1 - road
+      glass.opacity = glass.userData.exteriorTint * (cabin && glass.transparent ? 0.26 : 1)
+    }
+    grid.visible = road < 1
+    // Keep the half-metre grid near the car after a long trip, with the
+    // same phase at rest as the stationary showroom floor.
+    grid.position.x = intro ? (drive.distance - (intro.stopDistance ?? 0)) % 0.5 : 0
+    grid.material.uniforms.strength.value = 1 - road
+    shadow.position.y = drive ? 0.01 : 0
+    vehicle.rotation.y = drive?.yaw ?? 0
+    wheels.userData.roll(drive?.wheelDistance ?? 0)
+    if (drive) {
+      highway.driveCamera(camera, view === 'cabin', a, e, zoom, drive, rackTime > 0)
+      const powerAt = startAt - 0.32
+      if (!intro || intro.time >= powerAt) {
+        poweredSeconds = !intro || mode !== 'off' ? 1 : intro.time - powerAt
+        mode = engineMix(drive) < 0.5 ? 'ev' : 'gas'
+      }
+      engine = 0
+      shake = 0
+      highBeams = false
+    } else {
+      camera.near = 0.024
+      camera.far = 60
+      frameCamera(
+        camera,
+        view,
+        a,
+        e,
+        zoom,
+        opened,
+        consoleView,
+        ease(rackTime, 0, 1.4),
+        rackCloseUp,
+      )
+    }
+    fill.position.copy(camera.position)
+    fill.position.y += 0.75
+    fill.intensity = view === 'exterior' || isHeadlamp(view) ? 0 : view === 'cabin' ? 1.18 : 0.64
+    highway?.lightVehicle(scene, key, rim, ambient, fill, drive, road)
+    body.userData.updateWipers(
+      road * (drive?.conditions.rain ?? 0) * (1 - (drive?.cover ?? 0)),
+      drive?.elapsed ?? 0,
+      !!drive?.reduced,
+    )
+    // Only the sprung mass reacts to engine torque. The wheels stay on the ground.
+    body.rotation.x = shake * (0.0027 * Math.sin(phase * 4.5) + 0.00041 * Math.sin(phase * 37))
+    body.rotation.z = shake * (0.00036 * Math.sin(phase * 56) + 0.00145 * Math.sin(phase * 8))
+    body.position.y = shake * (0.00062 * Math.sin(phase * 53) + 0.00047 * Math.cos(phase * 31))
+    if (drive && view !== 'cabin' && !drive.reduced) {
+      // Let the suspension absorb small road undulations while the hubs stay planted.
+      body.position.y = 0.004 * Math.sin(drive.distance * 0.47)
+      body.rotation.x = 0.0022 * Math.sin(drive.distance * 0.32)
+      body.rotation.z = drive.pitch
+    }
+    const lightAngle = intro || drive?.game ? Math.atan2(camera.position.z, -camera.position.x) : a
+    const night = road * Math.max(drive?.conditions.night ?? 0, drive?.cover ?? 0)
+    lights(mode !== 'off', highBeams, lightAngle, canvas.height, view, welcome, drive, night)
+    const waking = updateDashboard(
+      mode,
+      poweredSeconds,
+      highBeams,
+      drive?.mph ?? null,
+      drive?.blink,
+      drive?.navigation && drive.preset === 'cabin' && !intro ? drive : null,
+    )
+    const dissipating = vapor.update(dt, view === 'cabin' ? 0 : engine)
+    mirrors.update(
+      camera,
+      opened,
+      view === 'cabin',
+      !!drive && !walking,
+      rackTime === rackDuration,
+      drive?.preset === 'cabin' && !intro,
+    )
+    mirrors.setRoad(road > 0 ? highway.draw(renderer, camera, view, drive) : null)
+    // Wheels start rolling before the highway appears and stop after it fades.
+    drive?.audio?.update(drive, camera, road)
+    const insetMirrors = drive?.game && drive.preset === 'cabin' && !intro
+    renderer.autoClear = !road
+    try {
+      if (insetMirrors) mirrors.mountedVisible(false)
+      renderer.render(scene, camera)
+      if (insetMirrors) mirrors.drawWings(width, height)
+    } finally {
+      if (insetMirrors) mirrors.mountedVisible(true)
+      renderer.autoClear = true
+    }
+    return dissipating || waking
+  }
+  function prepareDrive(make) {
+    highway ??= make(scene.environment)
+    return highway.createAudio
+  }
+  return {
+    draw,
+    dispose,
+    panelAt,
+    mirrorAt,
+    mirrorFocus,
+    tabletAt,
+    tabletFocus,
+    consoleAt,
+    locateControls,
+    prepareDrive,
+  }
+}

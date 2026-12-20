@@ -1,0 +1,59 @@
+import { makeTrek } from './trek.js'
+import { makeYakima } from './yakima.js'
+import { ease } from '../rack.js'
+
+// Share the bicycle geometry. Each bike has its own finish so one can fade
+// in over the cradles while the other stays fully opaque.
+function fade(group) {
+  const finishes = new Set()
+  group.traverse((obj) => {
+    if (obj.isMesh) finishes.add(obj.material)
+  })
+  return (alpha) => {
+    group.visible = alpha > 0
+    for (const material of finishes) {
+      material.opacity = alpha
+      material.transparent = alpha < 1
+    }
+  }
+}
+export function makeBikeRack(body) {
+  const { rack, arms, straps } = makeYakima()
+  rack.name = 'Yakima RidgeBack 2'
+  const inner = makeTrek()
+  const outer = inner.clone()
+  outer.traverse((obj) => {
+    if (obj.isMesh) obj.material = obj.material.clone()
+  })
+  const bikes = [inner, outer]
+  const reveal = bikes.map(fade)
+  const showRack = fade(rack)
+  // These coordinates are relative to the car. +X points out of the hitch.
+  body.add(rack, inner, outer)
+  let previous
+  return (time) => {
+    if (previous === time) return
+    previous = time
+    showRack(ease(time, 0, 0.23))
+    rack.position.x = 0.48 * (1 - ease(time, 0.08, 0.78))
+    arms.rotation.z = (-Math.PI / 2) * (1 - ease(time, 0.79, 1.42))
+    for (const [i, bike] of bikes.entries()) {
+      const t = time - 1.42 - i * 1.22
+      const approach = 1 - ease(t, 0, 0.69)
+      const lift = 1 - ease(t, 0.64, 1)
+      // Rear wheels on opposite sides let the bar and saddle of each bike nest.
+      const sign = i ? 1 : -1
+      const seat = straps[i].position
+      reveal[i](ease(t, 0, 0.31))
+      bike.position.set(
+        arms.position.x + seat.x + 0.38 * approach,
+        arms.position.y + seat.y + 0.019 + 0.063 * lift + 0.095 * approach,
+        0.041 * sign,
+      )
+      bike.rotation.set(sign * 0.08 * approach, (1 - i) * Math.PI + sign * 0.095 * approach, 0, 'YXZ')
+      const lock = ease(t, 1, 1.21)
+      straps[i].visible = lock > 0
+      straps[i].scale.y = Math.max(0.001, lock)
+    }
+  }
+}

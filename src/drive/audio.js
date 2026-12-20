@@ -1,0 +1,248 @@
+import { ease } from '../rack.js'
+import { engineMix } from './trip.js'
+import { highwayLimitMph } from './route.js'
+
+// Each run owns its road mix. The game owns the shared audio context so
+// transitions can fade out traffic without cutting off the result cue.
+export function createDriveAudio(lanes, onError, ctx, output = ctx.destination) {
+  const sources = []
+  const controller = new AbortController()
+  let active,
+    disposed = false
+  const gain = (volume, destination) => {
+    const node = ctx.createGain()
+    node.gain.value = volume
+    node.connect(destination)
+    return node
+  }
+  const filter = (type, hz, q, destination) => {
+    const node = ctx.createBiquadFilter()
+    node.type = type
+    node.frequency.value = hz
+    node.Q.value = q
+    node.connect(destination)
+    return node
+  }
+  const master = gain(0, output)
+  const road = gain(0, master)
+  const outside = filter('lowpass', 5500, 0, road)
+  const noise = ctx.createBuffer(1, ctx.sampleRate * 4, ctx.sampleRate)
+  const data = noise.getChannelData(0)
+  for (let i = 0; i < data.length; i++) data[i] = 2 * Math.random() - 1
+  function loop(buffer, destination, offset = 0) {
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+    source.loop = true
+    source.connect(destination)
+    source.start(0, offset)
+    sources.push(source)
+    return source
+  }
+  function pan(value, destination) {
+    const p = ctx.createStereoPanner()
+    p.pan.value = value
+    p.connect(destination)
+    return p
+  }
+  function band(hz, q, level, destination) {
+    const node = filter('bandpass', hz, q, gain(level, destination))
+    loop(noise, node, Math.random() * noise.duration)
+    return node.frequency
+  }
+
+  // Filter independent left/right tire textures through the cabin together.
+  const tires = gain(0, outside)
+  const air = gain(0, outside)
+  // Reuse the existing road noise buffer for wet tires and a softer roof hiss.
+  const shower = gain(0, outside)
+  band(2550, 0.75, 0.067, shower)
+  band(620, 1.2, 0.072, shower)
+  for (const side of [-0.68, 0.68]) {
+    const tread = pan(side, tires)
+    band(116, 0.85, 0.25, tread)
+    band(625, 1.15, 0.067, tread)
+    band(1180, 0.6, 0.051, pan(side, air))
+  }
+  // A low wash of idling traffic stays audible through a red light.
+  const city = gain(0, outside)
+  band(107, 1.8, 0.14, pan(0.48, city))
+  band(176, 1.9, 0.09, pan(-0.55, city))
+  band(540, 1.2, 0.021, city)
+  // Leave the slow electric roll quiet. The engine fades independently
+  // of the moving road so selecting Drive or Park never plays a tone.
+  const engine = gain(0, master)
+  const intake = filter('lowpass', 710, 0, engine)
+  let idle
+  fetch(import.meta.env.BASE_URL + 'audio/idle.mp3?mix=2', { signal: controller.signal })
+    .then((r) => {
+      if (!r.ok) throw Error('Missing engine recording')
+      return r.arrayBuffer()
+    })
+    .then((data) => ctx.decodeAudioData(data))
+    .then((buffer) => {
+      if (!disposed) idle = loop(buffer, intake)
+    })
+    .catch(() => {
+      if (!disposed) onError()
+    })
+
+  // Fixed cost even after thousands of overtakes. Track the nearest car in
+  // each lane. Attenuation falls to zero before the next slot takes over.
+  const voices = lanes.map((lane) => {
+    const panner = pan(0, outside)
+    const bus = gain(0, panner)
+    return {
+      lane,
+      pan: panner.pan,
+      volume: bus.gain,
+      spray: band(960, 0.9, 0.27, bus),
+      body: band(235, 2.6, 0.55, bus),
+    }
+  })
+  function pass(voice, camera, velocity, now) {
+    const ear = camera.position
+    let closest,
+      dx = 17
+    for (const spot of voice.lane) {
+      if (!spot.car?.visible || spot.y > 4 || Math.abs(spot.car.position.z - ear.z) > 20) continue
+      const x = spot.car.position.x - ear.x
+      if (Math.abs(x) < Math.abs(dx)) {
+        closest = spot
+        dx = x
+      }
+    }
+    if (!closest) {
+      voice.volume.setTargetAtTime(0, now, 0.055)
+      return
+    }
+    const dz = closest.car.position.z - ear.z
+    const range = Math.hypot(dx, dz, 2)
+    const right = camera.matrixWorld.elements
+    const direction = (dx * right[0] + dz * right[2]) / range
+    const radial = ((velocity - closest.speed) * dx) / range
+    const doppler = 343 / (343 + radial)
+    const size = Math.min(1.3, closest.car.userData.radius / 0.337)
+    const near = 1 - (dx / 17) ** 2
+    const strength = near * near * Math.min(1.18, 5.8 / range) * size
+    voice.volume.setTargetAtTime(strength * ease(Math.abs(closest.speed), 0, 7), now, 0.034)
+    voice.pan.setTargetAtTime(0.83 * direction, now, 0.04)
+    voice.spray.setTargetAtTime(((920 + 320 * near) * doppler) / size, now, 0.035)
+    voice.body.setTargetAtTime((215 * doppler) / size, now, 0.035)
+  }
+
+  // Two damped impacts across a pavement joint, separated by the wheelbase.
+  const impact = gain(0, road)
+  band(85, 1.5, 1.45, impact)
+  band(350, 0.85, 0.32, impact)
+  let nextJoint
+  function bump(distance, velocity, now) {
+    nextJoint ??= distance + 45 + Math.random() * 55
+    if (distance < nextJoint || velocity < 6) return
+    nextJoint = distance + 110 + Math.random() * 165
+    const strength = ((0.46 + Math.random() * 0.46) * velocity) / (highwayLimitMph * 0.44704)
+    for (const axle of [0, 1]) {
+      const t = now + (axle * 2.69) / velocity
+      impact.gain.setValueAtTime(0, t)
+      impact.gain.linearRampToValueAtTime(strength * (axle ? 0.76 : 1), t + 0.006)
+      impact.gain.exponentialRampToValueAtTime(0.0001, t + 0.114)
+    }
+  }
+
+  // Relay click on both edges, quieter outside the cabin. Keep one filtered
+  // noise source rather than scheduling a new sample on every flash.
+  const relay = gain(0, road)
+  const pitch = band(1350, 3.5, 1, relay)
+  let revealing = true,
+    last = -1,
+    lit = false,
+    rollingElectric = true
+  function update(drive, camera, roadLevel) {
+    const { mph, distance, elapsed, preset, blink, intro, conditions } = drive
+    // The electric transition and the final stop take priority over
+    // throttling the more expensive passing-car audio updates.
+    const gas = engineMix(drive)
+    if (
+      !active ||
+      disposed ||
+      elapsed === last ||
+      (mph > 0 && elapsed - last < 1 / 40 && rollingElectric === (gas === 0))
+    )
+      return
+    rollingElectric = gas === 0
+    last = elapsed
+    const now = ctx.currentTime
+    // Bring in passing cars and the road as the gray grid disappears.
+    if (intro || revealing) {
+      revealing = !!intro
+      road.gain.setTargetAtTime(roadLevel, now, 0.045)
+    }
+    const speed = mph / highwayLimitMph
+    // Pearl enters each course at speed. Open the throttle slightly into a cut.
+    const load = drive.braking ? -0.28 : 0.16 + Math.abs(drive.yaw) * 1.7
+    const cabin = preset === 'cabin' || preset === 'driver' || preset === 'pedals'
+    if (idle) {
+      idle.playbackRate.setTargetAtTime(
+        (1200 + 340 * speed + 980 * load + 28 * Math.sin(elapsed * 0.91)) / 1110,
+        now,
+        0.22,
+      )
+      const level = (cabin ? 0.48 : 0.67) + 0.35 * load
+      // A short power ramp absorbs the pedal change at the end of braking.
+      engine.gain.setTargetAtTime(level * Math.sin((gas * Math.PI) / 2), now, gas ? 0.16 : 0.065)
+    }
+    if (!roadLevel) return
+    if (lit !== !!blink) {
+      lit = !!blink
+      pitch.value = lit ? 1450 : 980
+      relay.gain.setValueAtTime(cabin ? 0.38 : 0.17, now)
+      relay.gain.exponentialRampToValueAtTime(0.0001, now + 0.057)
+    }
+    const tunnel = drive.cover ?? 0
+    outside.frequency.setTargetAtTime((cabin ? 930 : 5500) * (1 - 0.4 * tunnel), now, 0.09)
+    const bustle = drive.routeLabel === 'Midtown' ? 0.86 + 0.14 * Math.sin(1.3 * elapsed) : 0
+    city.gain.setTargetAtTime(bustle, now, 0.82)
+    shower.gain.setTargetAtTime(conditions.rain * (1 - tunnel) * (0.45 + 0.55 * speed), now, 0.18)
+    tires.gain.setTargetAtTime(
+      speed * (0.89 + 0.45 * tunnel + 0.07 * Math.sin(distance * 0.17)),
+      now,
+      0.1,
+    )
+    air.gain.setTargetAtTime(speed ** 2 * (cabin ? 0.35 : 0.8), now, 0.1)
+    const velocity = mph * 0.44704
+    for (const voice of voices) pass(voice, camera, velocity, now)
+    bump(distance, velocity, now)
+  }
+  function fade(volume, duration) {
+    const now = ctx.currentTime
+    const current = master.gain.value
+    master.gain.cancelScheduledValues(now)
+    master.gain.setValueAtTime(current, now)
+    master.gain.linearRampToValueAtTime(volume, now + duration)
+  }
+  function setActive(enabled) {
+    if (disposed || active === enabled) return
+    active = enabled
+    if (active) {
+      last = -1
+      fade(0.82, 0.15)
+    } else {
+      fade(0, 0.035)
+      impact.gain.cancelScheduledValues(ctx.currentTime)
+      impact.gain.value = 0
+    }
+  }
+  function close() {
+    if (disposed) return
+    disposed = true
+    controller.abort()
+    fade(0, 0.025)
+    for (const source of sources) source.stop(ctx.currentTime + 0.03)
+    setTimeout(() => master.disconnect(), 40)
+  }
+  // The last frame of pavement can disappear between two audio updates.
+  function silenceRoad() {
+    revealing = true
+    road.gain.setTargetAtTime(0, ctx.currentTime, 0.015)
+  }
+  return { update, setActive, silenceRoad, close }
+}

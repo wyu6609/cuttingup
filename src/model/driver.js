@@ -1,0 +1,78 @@
+import * as T from 'three'
+import { closeAt, latchedAt, panelPose, seatedAt, startAt } from '../drive/entrance.js'
+import { addFootwell } from './footwell.js'
+import { makeArms } from './driverArms.js'
+import { makeDriverHead } from './driverHead.js'
+import { makeDriverBody } from './driverBody.js'
+import { axis, hub, steeringAngle } from './steering.js'
+
+// Seated proportions for a 5 ft 10 in driver. Keep the neck pivot behind
+// the eyes so a glance moves the glasses naturally along with the face.
+export function addDriver(body) {
+  const wheel = body.getObjectByName('steering-wheel')
+  const arms = makeArms(wheel)
+  const feet = addFootwell(body)
+  const torso = makeDriverBody()
+  const face = makeDriverHead()
+  const neck = new T.Group()
+  neck.name = 'driver-head'
+  neck.position.set(-0.117, 1.278, hub.z)
+  face.position.set(-0.085, 0.093, 0)
+  face.scale.z = 1.035
+  neck.add(face)
+  body.add(neck, torso, arms.pair)
+
+  let lastAngle, lastOffset, lastReach
+  return (drive, pov, consoleView) => {
+    const steering = steeringAngle(drive)
+    torso.userData.firstPerson(pov)
+    const seatOffset = torso.position.x
+    // The same clock runs backwards when parking. First press the inside
+    // release, then slide onto the upright pull before the door swings out.
+    const intro = drive?.intro
+    const t = intro?.time ?? startAt
+    const releaseAt = latchedAt + 0.18
+    const reach =
+      t < startAt
+        ? T.MathUtils.smoothstep(t, seatedAt, closeAt) *
+          (1 - T.MathUtils.smoothstep(t, intro.parking ? releaseAt : latchedAt + 0.03, startAt))
+        : 0
+    if (lastAngle !== steering || lastOffset !== seatOffset || reach || lastReach) {
+      wheel.quaternion.setFromAxisAngle(axis, steering)
+      const open = reach ? panelPose(intro).frontLeft : 0
+      const release = intro?.parking ? T.MathUtils.smoothstep(t, latchedAt, releaseAt) : 0
+      arms.update(seatOffset, reach, open, release)
+      lastReach = reach
+      lastOffset = seatOffset
+      lastAngle = steering
+    }
+    const time = drive && !drive.reduced ? drive.elapsed : 0
+    const line = drive?.remark
+    if (line && !line.pan && !drive.reduced) {
+      const t = (time - line.start) / 1.38
+      const k = Math.floor(t * 15)
+      const vowel = line.text[k] ?? ' '
+      const open = /[a-z]/i.test(vowel) ? 0.15 + 0.56 * Math.sin(t * 14) ** 2 : 0
+      const rounded = /[ouw]/i.test(vowel) ? 0.82 : 0.2
+      face.userData.speak(open * (1 - rounded), open * rounded)
+    } else face.userData.speak(0, 0)
+    const pass = drive?.pass
+    const glance =
+      pass && !drive.reduced
+        ? (pass.returning ? -1 : 1) *
+          Math.sin(Math.PI * Math.min(1, (time - pass.started) / pass.warning)) ** 2
+        : 0
+    const look = (drive?.yaw || 0) * 0.46 + 0.017 * Math.sin(time * 0.79) + 0.22 * glance
+    neck.rotation.y = look + 0.5 * reach
+    neck.rotation.z =
+      0.024 + 0.009 * Math.sin(time * 1.4) + (drive?.pitch || 0) * 1.6 + 0.16 * reach
+    const phase = (time + 0.52 * Math.sin(0.83 * time)) % 4.1
+    face.userData.blink(1 - T.MathUtils.smoothstep(Math.abs(phase - 2.2), 0.012, 0.114))
+    // Park is an empty car, including in mirror captures. In the driver's
+    // own view the jacket joins the sleeves below the eye, clear of the mirrors.
+    const seated = !!drive && !consoleView
+    neck.visible = seated && !pov
+    torso.visible = arms.pair.visible = arms.hands.visible = seated
+    feet(drive, seatOffset, !seated)
+  }
+}

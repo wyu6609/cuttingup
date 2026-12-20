@@ -1,0 +1,196 @@
+import * as T from 'three'
+import { frameMirror, mirrorTarget, mirrorWindow } from './mirrorCapture.js'
+import { makeWingViews } from './wingViews.js'
+import { allPanels } from '../inspection.js'
+import { mirrorCenter, mirrorNormal, mirrorSpan as halfHeight } from './sightlines.js'
+
+// Each glass face samples a rear-facing camera attached to its own housing.
+// The reflected eye ray moves every frame. The views of the seats and bodywork
+// only need to be captured again when the doors or liftgate change position.
+const aspect = 2
+
+// Keep the shell and mounting hardware in their own batches. In the game
+// cockpit their live glass is shown as an inset instead of being cropped
+// off at the window edge. Exterior views retain every original part.
+export function isolateMirror(body, start) {
+  const finishes = new Map()
+  for (const part of body.children.slice(start)) {
+    const original = part.material
+    if (!original || original.name === 'rear-facing-mirror') continue
+    if (!finishes.has(original)) {
+      const finish = original.clone()
+      finish.userData.mirrorHardware = true
+      // The original turn signal already carries the mirror's spill lights.
+      delete finish.userData.emitters
+      finishes.set(original, finish)
+    }
+    part.material = finishes.get(original)
+  }
+}
+
+export function mirrorGlass(side) {
+  const center = mirrorCenter(side)
+  const glass = new T.ShaderMaterial({
+    name: 'rear-facing-mirror',
+    side: T.DoubleSide,
+    uniforms: {
+      center: { value: center },
+      wing: { value: side },
+      aim: { value: mirrorNormal(side) },
+      span: { value: new T.Vector2(halfHeight * aspect, halfHeight) },
+      crop: { value: mirrorWindow(side, false) },
+      reflection: { value: null },
+      rearRoad: { value: null },
+      onRoad: { value: false },
+    },
+    vertexShader: `
+      uniform vec3 center;
+      varying vec3 toEye;
+      varying vec3 offset;
+      void main() {
+        vec4 eye = modelViewMatrix * vec4(position, 1.);
+        toEye = -eye.xyz * mat3(modelViewMatrix);
+        offset = position - center;
+        gl_Position = projectionMatrix * eye;
+      }
+    `,
+    fragmentShader: `
+      uniform float wing;
+      uniform vec3 aim;
+      uniform vec2 span;
+      uniform vec4 crop;
+      uniform sampler2D reflection;
+      uniform sampler2D rearRoad;
+      uniform bool onRoad;
+      varying vec3 toEye;
+      varying vec3 offset;
+
+      // The silver backing picks up the studio horizon beyond the car.
+      vec3 studio(vec3 ray) {
+        float h = ray.y + .075 - .1 * ray.z;
+        vec3 c = mix(vec3(.27,.31,.37), vec3(.72,.83,.97), smoothstep(-.04,.02,h));
+        c *= 1. - .58 * smoothstep(.03,.68,h);
+        c += .25 * smoothstep(.05,.65,-h);
+        c += .46 * (1. - smoothstep(.012,.046,abs(h - .26 - ray.z*.09)));
+        c += .34 * (1. - smoothstep(.015,.075,abs(h + .31 - ray.x*.24)));
+        c += .16 * (1. - smoothstep(.018,.06,abs(h + .45 + ray.z*.24)));
+        c += .26 * (1. - smoothstep(.03,.21,abs(ray.z + .31))) * smoothstep(.0,.35,h);
+        return c;
+      }
+      void main() {
+        // Slight convexity broadens the field at each outer edge.
+        vec3 normal = aim;
+        float outer = max(0.,wing*offset.z/.102);
+        float sweep = wing > 0. ? 1.28 : 1.88;
+        normal.yz += offset.yz * mix(vec2(.34), vec2(1.4,sweep+.56*outer*outer), abs(wing));
+        vec3 ray = reflect(-normalize(toEye), normalize(normal));
+        vec2 plane = ray.zy / (max(ray.x,.001) * span);
+        vec2 uv = (.5 + .5 * plane - crop.xy) / crop.zw;
+        vec4 view = texture2D(reflection, uv, -.35);
+        float inside = step(.01,ray.x) * (1. - smoothstep(.83,1.,max(abs(plane.x),abs(plane.y))));
+        vec3 sky = onRoad ? texture2D(rearRoad, clamp(uv, .001, .999), -.35).rgb : studio(ray);
+        // From outside the wing mirror catches the darker studio wall.
+        // Leave the driver's sightline and live highway capture untouched.
+        if (!onRoad) {
+          float outside = smoothstep(.0, .35, wing * normalize(toEye).z);
+          sky *= mix(1., .075 + .18 * smoothstep(.04, .3, ray.y), outside);
+        }
+        vec3 color = mix(sky, view.rgb + sky * (1. - view.a), inside);
+        float glint = pow(1. - abs(dot(normalize(toEye),normalize(normal))), 4.);
+        color = color * vec3(.80,.89,.98) + vec3(.014,.020,.028) + .14 * glint;
+        gl_FragColor = vec4(color, 1.);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+  })
+  return glass
+}
+
+export function createMirrors(body, scene, renderer) {
+  const camera = new T.PerspectiveCamera(
+    T.MathUtils.radToDeg(2 * Math.atan(halfHeight)),
+    aspect,
+    0.04,
+    6,
+  )
+  const look = new T.Vector3()
+  const localEye = new T.Vector3()
+  const mirrors = []
+  const mounted = []
+  body.traverse((mesh) => {
+    if (mesh.material?.userData.mirrorHardware) mounted.push(mesh)
+    if (mesh.material?.name !== 'rear-facing-mirror') return
+    mounted.push(mesh)
+    const { center, reflection, wing } = mesh.material.uniforms
+    const target = wing.value ? mirrorTarget(832, 576) : mirrorTarget(1280, 512)
+    reflection.value = target.texture
+    mirrors.push({ mesh, center: center.value, target, wing: wing.value })
+  })
+  let wings
+  function drawWings(width, height) {
+    wings ??= makeWingViews(mirrors)
+    wings.draw(renderer, width, height)
+  }
+  function update(eye, opened, cabin, occupied, loaded, seated = false) {
+    // Cache in the vehicle's frame of reference. Idling, zooming and orbiting
+    // do not require any additional passes over the car.
+    let pose = Number(cabin) + 2 * Number(occupied) + 4 * Number(loaded) + 8 * Number(seated)
+    for (const key of allPanels) {
+      if (key === 'hood') continue
+      const openness = opened[key] || 0
+      if (openness > 0 && openness < 1) return
+      pose = 2 * pose + openness
+    }
+    let capturing = false
+    for (const mirror of mirrors) {
+      const { mesh, center, target, wing } = mirror
+      if (mirror.pose === pose) continue
+      mesh.worldToLocal(localEye.copy(eye.position)).sub(center)
+      if (localEye.dot(mesh.material.uniforms.aim.value) <= 0) continue
+      if (!capturing) {
+        for (const other of mirrors) other.mesh.visible = false
+        capturing = true
+      }
+      const crop = mirrorWindow(wing, seated)
+      mesh.material.uniforms.crop.value = crop
+      frameMirror(camera, crop)
+      camera.position.copy(center).applyMatrix4(mesh.matrixWorld)
+      camera.up.set(0, 1, 0).transformDirection(mesh.matrixWorld)
+      camera.lookAt(look.set(1, 0, 0).transformDirection(mesh.matrixWorld).add(camera.position))
+      renderer.setRenderTarget(target)
+      renderer.render(scene, camera)
+      mirror.pose = pose
+    }
+    if (capturing) {
+      renderer.setRenderTarget(null)
+      for (const { mesh } of mirrors) mesh.visible = true
+    }
+  }
+  function setRoad(textures) {
+    for (const { mesh, wing } of mirrors) {
+      const texture = textures?.[wing] ?? null
+      mesh.material.uniforms.rearRoad.value = texture
+      mesh.material.uniforms.onRoad.value = !!texture
+    }
+  }
+  function sideAt(raycaster) {
+    for (const { mesh, wing } of mirrors) {
+      if (raycaster.intersectObject(mesh, false).length) return wing
+    }
+    return null
+  }
+  return {
+    update,
+    setRoad,
+    drawWings,
+    mountedVisible(visible) {
+      for (const part of mounted) part.visible = visible
+    },
+    sideAt,
+    dispose() {
+      wings?.dispose()
+      mirrors.forEach(({ target }) => target.dispose())
+    },
+  }
+}

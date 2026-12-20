@@ -1,0 +1,70 @@
+// The four door hinges rotate around the vertical axis. Hood and liftgate
+// rotate around the transverse axis. Left is the US driver's side (+Z).
+export const panels = {
+  frontLeft: { label: 'Driver', pivot: [-0.826, 0, 0.825], axis: 'y', angle: -1.15 },
+  frontRight: { label: 'Passenger', pivot: [-0.826, 0, -0.825], axis: 'y', angle: 1.15 },
+  rearLeft: { label: 'Rear left', pivot: [0.22, 0, 0.822], axis: 'y', angle: -1.15 },
+  rearRight: { label: 'Rear right', pivot: [0.22, 0, -0.822], axis: 'y', angle: 1.15 },
+  hood: { label: 'Hood', pivot: [-1.035, 1.154, 0], axis: 'z', angle: -1.07 },
+  hatch: { label: 'Liftgate', pivot: [1.819, 1.584, 0], axis: 'z', angle: 1.6 },
+}
+export const allPanels = Object.keys(panels)
+export const doors = allPanels.filter((key) => panels[key].axis === 'y')
+// Headlamps have inspection cameras but no hinges or open/closed state.
+export const isHeadlamp = (view) => view === 'lampLeft' || view === 'lampRight'
+// A seated look around is distinct from an exterior orbit. Clamp the
+// input itself so reversing a drag at either stop immediately works.
+const turn = (82 * Math.PI) / 180
+export function constrainCabin(camera, preset, consoleView = false) {
+  const limits =
+    preset === 'driver'
+      ? [2.1, 3.17, -0.53, 0.26]
+      : preset === 'pedals'
+        ? [-1.255, -0.355, -0.65, 0.18]
+        : consoleView
+          ? [-0.55, 0.55, -1.35, -0.6]
+          : [-turn, turn, preset ? -0.72 : -1.06, preset ? 0.52 : 0.98]
+  camera.azimuth = Math.min(limits[1], Math.max(limits[0], camera.azimuth))
+  camera.elevation = Math.min(limits[3], Math.max(limits[2], camera.elevation))
+}
+
+export const cameras = {
+  exterior: [0.64, 0.082],
+  lampLeft: [0.52, 0.105],
+  lampRight: [-0.52, 0.105],
+  cabin: [-0.16, -0.393],
+  hood: [0.015, 0.778],
+  hatch: [Math.PI, 0.115],
+  frontLeft: [1.804, 0.206],
+  frontRight: [-1.804, 0.206],
+  rearLeft: [1.8, 0.215],
+  rearRight: [-1.8, 0.215],
+}
+export function createPanels(onMove = () => {}) {
+  const positions = {},
+    targets = {},
+    transitions = {}
+  const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
+  function set(key, open) {
+    if (!!targets[key] === open) return
+    targets[key] = open
+    const from = positions[key] || 0
+    const to = Number(open)
+    // The powered liftgate eases into the upper and lower stops more slowly than a door.
+    const fullTravel = key === 'hatch' ? (open ? 1650 : 1550) : key === 'hood' ? 780 : 620
+    const duration = fullTravel * Math.abs(to - from)
+    transitions[key] = { from, to, start: performance.now(), duration }
+    onMove(key, open, motion.matches ? 0 : duration / 1000, from)
+  }
+  function step(time) {
+    for (const key in transitions) {
+      const { from, to, start, duration } = transitions[key]
+      const t =
+        motion.matches || !duration ? 1 : Math.max(0, Math.min(1, (time - start) / duration))
+      positions[key] = from + (to - from) * t * t * (3 - 2 * t)
+      if (t === 1) delete transitions[key]
+    }
+    return Object.keys(transitions).length > 0
+  }
+  return { positions, targets, set, step }
+}
